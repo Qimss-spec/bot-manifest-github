@@ -1,0 +1,234 @@
+name: Get GitHub Manifest
+
+on:
+  # Boleh run manually dari GitHub UI
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: 'GitHub repository URL'
+        required: true
+        default: 'https://api.github.com/repos/octocat/Hello-World'
+  
+  # Auto run setiap 6 jam
+  schedule:
+    - cron: '0 */6 * * *'
+
+jobs:
+  fetch-manifest:
+    runs-on: ubuntu-latest
+    
+    steps:
+      # Step 1: Checkout code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      # Step 2: Setup Python (optional, for more complex processing)
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      # Step 3: Create output directory
+      - name: Create output directory
+        run: mkdir -p manifest-data
+      
+      # Step 4: Fetch manifest from GitHub API
+      - name: Fetch GitHub repository manifest
+        id: fetch
+        run: |
+          # Jika manual trigger, guna input. Jika schedule, guna default
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            API_URL="${{ github.event.inputs.repo_url }}"
+          else
+            # Default repository - boleh tukar ikut keperluan
+            API_URL="https://api.github.com/repos/octocat/Hello-World"
+          fi
+          
+          echo "Fetching from: $API_URL"
+          
+          # Fetch repository info dari GitHub API
+          curl -s -H "Accept: application/vnd.github.v3+json" \
+               -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+               "$API_URL" > manifest-data/repo-manifest.json
+          
+          # Fetch additional info - branches
+          curl -s -H "Accept: application/vnd.github.v3+json" \
+               -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+               "$API_URL/branches" > manifest-data/branches.json
+          
+          # Fetch additional info - tags/releases
+          curl -s -H "Accept: application/vnd.github.v3+json" \
+               -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+               "$API_URL/releases" > manifest-data/releases.json
+          
+          # Fetch additional info - contributors
+          curl -s -H "Accept: application/vnd.github.v3+json" \
+               -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+               "$API_URL/contributors" > manifest-data/contributors.json
+          
+          echo "Manifest fetched successfully"
+      
+      # Step 5: Process and extract key information
+      - name: Process manifest data
+        id: process
+        run: |
+          python3 << EOF
+          import json
+          from datetime import datetime
+          
+          # Read manifest files
+          with open('manifest-data/repo-manifest.json', 'r') as f:
+              repo_data = json.load(f)
+          
+          with open('manifest-data/branches.json', 'r') as f:
+              branches = json.load(f)
+          
+          with open('manifest-data/releases.json', 'r') as f:
+              releases = json.load(f)
+          
+          # Extract key information
+          manifest_info = {
+              "timestamp": datetime.now().isoformat(),
+              "repository": {
+                  "name": repo_data.get('full_name'),
+                  "description": repo_data.get('description'),
+                  "url": repo_data.get('html_url'),
+                  "stars": repo_data.get('stargazers_count'),
+                  "forks": repo_data.get('forks_count'),
+                  "open_issues": repo_data.get('open_issues_count'),
+                  "default_branch": repo_data.get('default_branch'),
+                  "created_at": repo_data.get('created_at'),
+                  "updated_at": repo_data.get('updated_at'),
+                  "pushed_at": repo_data.get('pushed_at'),
+                  "language": repo_data.get('language')
+              },
+              "branches_count": len(branches) if isinstance(branches, list) else 0,
+              "releases_count": len(releases) if isinstance(releases, list) else 0,
+              "latest_release": releases[0] if releases and len(releases) > 0 else None,
+              "top_branches": [b.get('name') for b in branches[:5]] if isinstance(branches, list) else []
+          }
+          
+          # Save processed manifest
+          with open('manifest-data/processed-manifest.json', 'w') as f:
+              json.dump(manifest_info, f, indent=2)
+          
+          # Set outputs untuk steps seterusnya
+          repo_name = repo_data.get('full_name', 'unknown')
+          stars = repo_data.get('stargazers_count', 0)
+          
+          # Write to GitHub output
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"repo_name={repo_name}\n")
+              f.write(f"stars={stars}\n")
+              f.write(f"has_releases={'true' if releases and len(releases) > 0 else 'false'}\n")
+          
+          print(f"✅ Processed manifest for: {repo_name}")
+          print(f"⭐ Stars: {stars}")
+          print(f"📦 Releases: {len(releases)}")
+          
+          EOF
+        env:
+          GITHUB_OUTPUT: ${{ github.action_path }}/output.txt
+      
+      # Step 6: Compare with previous manifest (if exists)
+      - name: Compare with previous manifest
+        id: compare
+        run: |
+          # Download previous artifact if exists
+          # Check if we have stored manifest from previous run
+          if [ -f "previous-manifest/processed-manifest.json" ]; then
+            python3 << EOF
+            import json
+            with open('manifest-data/processed-manifest.json', 'r') as current:
+                current_data = json.load(current)
+            
+            with open('previous-manifest/processed-manifest.json', 'r') as prev:
+                prev_data = json.load(prev)
+            
+            # Check for changes
+            changes = []
+            
+            if current_data['repository']['stars'] != prev_data['repository']['stars']:
+                changes.append(f"stars: {prev_data['repository']['stars']} → {current_data['repository']['stars']}")
+            
+            if current_data['repository']['forks'] != prev_data['repository']['forks']:
+                changes.append(f"forks: {prev_data['repository']['forks']} → {current_data['repository']['forks']}")
+            
+            if current_data['releases_count'] != prev_data['releases_count']:
+                changes.append(f"releases: {prev_data['releases_count']} → {current_data['releases_count']}")
+            
+            if len(changes) > 0:
+                print("CHANGES_DETECTED=true")
+                print("Changes found:")
+                for change in changes:
+                    print(f"  - {change}")
+            else:
+                print("CHANGES_DETECTED=false")
+                print("No changes detected")
+            
+            # Save changes to file
+            with open('manifest-data/changes.log', 'w') as f:
+                if changes:
+                    f.write('\n'.join(changes))
+                else:
+                    f.write('No changes')
+            
+            EOF
+          else:
+            echo "No previous manifest found - first run"
+            echo "CHANGES_DETECTED=true" >> $GITHUB_OUTPUT
+          fi
+      
+      # Step 7: Create summary report
+      - name: Create summary
+        run: |
+          echo "# 📊 GitHub Manifest Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          python3 << EOF
+          import json
+          
+          with open('manifest-data/processed-manifest.json', 'r') as f:
+              data = json.load(f)
+          
+          repo = data['repository']
+          
+          print(f"## 📦 Repository: {repo['name']}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- 📝 Description: {repo['description'] or 'No description'}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- ⭐ Stars: {repo['stars']}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- 🍴 Forks: {repo['forks']}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- 🐛 Open Issues: {repo['open_issues']}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- 💻 Language: {repo['language'] or 'N/A'}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- 🌿 Default Branch: {repo['default_branch']}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- 📅 Last Updated: {repo['updated_at']}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          print(f"- 📦 Releases: {data['releases_count']}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          
+          if data['latest_release']:
+              release = data['latest_release']
+              print(f"- 🏷️ Latest Release: {release.get('tag_name', 'N/A')}", file=open(os.environ['GITHUB_STEP_SUMMARY'], 'a'))
+          
+          EOF
+      
+      # Step 8: Upload manifest as artifact
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-data
+          path: manifest-data/
+          retention-days: 30
+      
+      # Step 9: Save current manifest for next comparison
+      - name: Save for next run
+        uses: actions/upload-artifact@v4
+        with:
+          name: previous-manifest
+          path: manifest-data/processed-manifest.json
+          retention-days: 90
+      
+      # Step 10: Optional - Send notification if changes detected
+      - name: Send notification on changes
+        if: steps.compare.outputs.CHANGES_DETECTED == 'true'
+        run: |
+          echo "🔔 Changes detected in repository manifest!"
+          echo "Check the workflow artifacts for details."
+          # Boleh tambah Discord/Telegram webhook di sini
